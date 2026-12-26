@@ -5,13 +5,28 @@ Produces a quality_report and flags for the Optimizer.
 import json
 from datetime import datetime, timezone
 
-from langchain.agents import AgentExecutor, create_tool_calling_agent
-from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 
 from backend.agents.llm_registry import get_groq_with_fallback
 from backend.agents.state import VideoProductionState
 from backend.app.storage import update_job_status
 from backend.tools.platform_tools import validate_platform_specs, check_word_count
+
+
+def _run_agent(llm, tools, system_text: str, human_text: str, max_iter: int = 6) -> str:
+    bound = llm.bind_tools(tools)
+    tool_map = {t.name: t for t in tools}
+    messages = [SystemMessage(content=system_text), HumanMessage(content=human_text)]
+    for _ in range(max_iter):
+        response = bound.invoke(messages)
+        messages.append(response)
+        if not getattr(response, "tool_calls", None):
+            return response.content
+        for tc in response.tool_calls:
+            result = tool_map[tc["name"]].invoke(tc["args"])
+            messages.append(ToolMessage(content=str(result), tool_call_id=tc["id"]))
+    return messages[-1].content if hasattr(messages[-1], "content") else ""
+
 
 SYSTEM_PROMPT = """You are a content quality analyst for short-form social video.
 
@@ -68,27 +83,19 @@ def run_analyst(state: VideoProductionState) -> dict:
     llm = get_groq_with_fallback()
     tools = [validate_platform_specs, check_word_count]
 
-    prompt = ChatPromptTemplate.from_messages([
-        ("system", SYSTEM_PROMPT),
-        ("human", HUMAN_PROMPT),
-        ("placeholder", "{agent_scratchpad}"),
-    ])
-
-    agent = create_tool_calling_agent(llm, tools, prompt)
-    executor = AgentExecutor(agent=agent, tools=tools, verbose=False, max_iterations=4)
-
     try:
-        result = executor.invoke({
-            "platform": platform,
-            "hook": state.get("hook", ""),
-            "script": script,
-            "cta": state.get("cta", ""),
-            "caption": state.get("caption", ""),
-            "hashtags": ", ".join(state.get("hashtags", [])),
-            "word_count": word_count,
-            "word_limit": word_limit,
-        })
-        raw = result.get("output", "{}").strip()
+        system_text = SYSTEM_PROMPT.format(
+            platform=platform,
+            hook=state.get("hook", ""),
+            script=script,
+            cta=state.get("cta", ""),
+            caption=state.get("caption", ""),
+            hashtags=", ".join(state.get("hashtags", [])),
+            word_count=word_count,
+            word_limit=word_limit,
+        )
+        human_text = HUMAN_PROMPT.format(platform=platform)
+        raw = _run_agent(llm, tools, system_text, human_text, max_iter=4).strip()
         if raw.startswith("```"):
             raw = raw.split("```")[1]
             if raw.startswith("json"):

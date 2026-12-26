@@ -5,13 +5,28 @@ Uses Claude Haiku for best creative quality; falls back to Groq.
 import json
 from datetime import datetime, timezone
 
-from langchain.agents import AgentExecutor, create_tool_calling_agent
-from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 
 from backend.agents.llm_registry import get_designer_llm
 from backend.agents.state import VideoProductionState
 from backend.app.storage import update_job_status
 from backend.tools.platform_tools import check_word_count, score_hook_quality
+
+
+def _run_agent(llm, tools, system_text: str, human_text: str, max_iter: int = 6) -> str:
+    bound = llm.bind_tools(tools)
+    tool_map = {t.name: t for t in tools}
+    messages = [SystemMessage(content=system_text), HumanMessage(content=human_text)]
+    for _ in range(max_iter):
+        response = bound.invoke(messages)
+        messages.append(response)
+        if not getattr(response, "tool_calls", None):
+            return response.content
+        for tc in response.tool_calls:
+            result = tool_map[tc["name"]].invoke(tc["args"])
+            messages.append(ToolMessage(content=str(result), tool_call_id=tc["id"]))
+    return messages[-1].content if hasattr(messages[-1], "content") else ""
+
 
 PLATFORM_CONSTRAINTS = {
     "tiktok":    {"max_words": 150, "optimal_seconds": 45, "cta_style": "comment or duet"},
@@ -74,28 +89,19 @@ def run_designer(state: VideoProductionState) -> dict:
 
     revision_context = _build_revision_context(state)
 
-    prompt = ChatPromptTemplate.from_messages([
-        ("system", SYSTEM_PROMPT),
-        ("human", HUMAN_PROMPT),
-        ("placeholder", "{agent_scratchpad}"),
-    ])
-
-    agent = create_tool_calling_agent(llm, tools, prompt)
-    executor = AgentExecutor(agent=agent, tools=tools, verbose=False, max_iterations=5)
-
     try:
-        result = executor.invoke({
-            "platform": platform,
-            "max_words": constraints["max_words"],
-            "optimal_seconds": constraints["optimal_seconds"],
-            "cta_style": constraints["cta_style"],
-            "revision_context": revision_context,
-            "viral_angle": state.get("viral_angle", ""),
-            "platform_strategy": json.dumps(state.get("platform_strategy", {})),
-            "trending_topics": ", ".join(state.get("trend_analysis", {}).get("trending_topics", [])),
-            "topic": topic,
-        })
-        raw = result.get("output", "{}").strip()
+        system_text = SYSTEM_PROMPT.format(
+            platform=platform,
+            max_words=constraints["max_words"],
+            optimal_seconds=constraints["optimal_seconds"],
+            cta_style=constraints["cta_style"],
+            revision_context=revision_context,
+            viral_angle=state.get("viral_angle", ""),
+            platform_strategy=json.dumps(state.get("platform_strategy", {})),
+            trending_topics=", ".join(state.get("trend_analysis", {}).get("trending_topics", [])),
+        )
+        human_text = HUMAN_PROMPT.format(topic=topic)
+        raw = _run_agent(llm, tools, system_text, human_text, max_iter=5).strip()
         if raw.startswith("```"):
             raw = raw.split("```")[1]
             if raw.startswith("json"):

@@ -5,8 +5,7 @@ content angle for the given topic and platform.
 import json
 from datetime import datetime, timezone
 
-from langchain.agents import AgentExecutor, create_tool_calling_agent
-from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 
 from backend.agents.llm_registry import get_groq_with_fallback
 from backend.agents.state import VideoProductionState
@@ -16,6 +15,21 @@ from backend.tools.search_tools import (
     search_algorithm_updates,
     search_competitor_content,
 )
+
+
+def _run_agent(llm, tools, system_text: str, human_text: str, max_iter: int = 6) -> str:
+    bound = llm.bind_tools(tools)
+    tool_map = {t.name: t for t in tools}
+    messages = [SystemMessage(content=system_text), HumanMessage(content=human_text)]
+    for _ in range(max_iter):
+        response = bound.invoke(messages)
+        messages.append(response)
+        if not getattr(response, "tool_calls", None):
+            return response.content
+        for tc in response.tool_calls:
+            result = tool_map[tc["name"]].invoke(tc["args"])
+            messages.append(ToolMessage(content=str(result), tool_call_id=tc["id"]))
+    return messages[-1].content if hasattr(messages[-1], "content") else ""
 
 SYSTEM_PROMPT = """You are a viral content strategist specializing in short-form video for {platform}.
 
@@ -57,21 +71,10 @@ def run_strategist(state: VideoProductionState) -> dict:
     llm = get_groq_with_fallback()
     tools = [search_trending, search_algorithm_updates, search_competitor_content]
 
-    prompt = ChatPromptTemplate.from_messages([
-        ("system", SYSTEM_PROMPT),
-        ("human", HUMAN_PROMPT),
-        ("placeholder", "{agent_scratchpad}"),
-    ])
-
-    agent = create_tool_calling_agent(llm, tools, prompt)
-    executor = AgentExecutor(agent=agent, tools=tools, verbose=False, max_iterations=6)
-
     try:
-        result = executor.invoke({
-            "platform": platform,
-            "topic": topic,
-        })
-        raw = result.get("output", "{}")
+        system_text = SYSTEM_PROMPT.format(platform=platform, topic=topic)
+        human_text = HUMAN_PROMPT.format(platform=platform, topic=topic)
+        raw = _run_agent(llm, tools, system_text, human_text)
         # Strip any markdown code fences
         raw = raw.strip()
         if raw.startswith("```"):
