@@ -15,6 +15,7 @@ Topology:
                                                      │
                                                     END
 """
+import sqlite3
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.sqlite import SqliteSaver
 
@@ -77,7 +78,8 @@ def build_graph() -> tuple:
 
     graph.add_edge("publisher", END)
 
-    checkpointer = SqliteSaver.from_conn_string(CHECKPOINTS_DB)
+    conn = sqlite3.connect(CHECKPOINTS_DB, check_same_thread=False)
+    checkpointer = SqliteSaver(conn)
     compiled = graph.compile(checkpointer=checkpointer, interrupt_before=["human_gate"])
 
     return compiled, checkpointer

@@ -6,14 +6,29 @@ Produces actionable optimization_feedback for the Designer on loop iterations.
 import json
 from datetime import datetime, timezone
 
-from langchain.agents import AgentExecutor, create_tool_calling_agent
-from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 
 from backend.agents.llm_registry import get_groq_with_fallback
 from backend.agents.state import VideoProductionState
 from backend.app.storage import update_job_status
 from backend.tools.search_tools import search_algorithm_updates, search_monetization_criteria
 from backend.tools.scoring_rubrics import compute_full_score
+
+
+def _run_agent(llm, tools, system_text: str, human_text: str, max_iter: int = 6) -> str:
+    bound = llm.bind_tools(tools)
+    tool_map = {t.name: t for t in tools}
+    messages = [SystemMessage(content=system_text), HumanMessage(content=human_text)]
+    for _ in range(max_iter):
+        response = bound.invoke(messages)
+        messages.append(response)
+        if not getattr(response, "tool_calls", None):
+            return response.content
+        for tc in response.tool_calls:
+            result = tool_map[tc["name"]].invoke(tc["args"])
+            messages.append(ToolMessage(content=str(result), tool_call_id=tc["id"]))
+    return messages[-1].content if hasattr(messages[-1], "content") else ""
+
 
 SYSTEM_PROMPT = """You are a platform algorithm intelligence agent with deep expertise in TikTok, YouTube Shorts, and Instagram Reels as of {year}.
 
@@ -101,34 +116,26 @@ def run_optimizer(state: VideoProductionState) -> dict:
     llm = get_groq_with_fallback()
     tools = [search_algorithm_updates, search_monetization_criteria]
 
-    prompt = ChatPromptTemplate.from_messages([
-        ("system", SYSTEM_PROMPT),
-        ("human", HUMAN_PROMPT),
-        ("placeholder", "{agent_scratchpad}"),
-    ])
-
-    agent = create_tool_calling_agent(llm, tools, prompt)
-    executor = AgentExecutor(agent=agent, tools=tools, verbose=False, max_iterations=6)
-
     year = datetime.now().year
 
     try:
-        result = executor.invoke({
-            "year": year,
-            "platform": platform,
-            "topic": state.get("topic", ""),
-            "hook": state.get("hook", ""),
-            "script": state.get("script", "")[:500],  # truncate for prompt size
-            "cta": state.get("cta", ""),
-            "caption": state.get("caption", ""),
-            "hashtags": ", ".join(state.get("hashtags", [])),
-            "technical_metadata": json.dumps(state.get("technical_metadata", {})),
-            "rubric_score": rubric_score,
-            "quality_flags": ", ".join(state.get("quality_flags", [])),
-            "iteration_count": iteration_count,
-            "max_iterations": state.get("max_iterations", 3),
-        })
-        raw = result.get("output", "{}").strip()
+        system_text = SYSTEM_PROMPT.format(
+            year=year,
+            platform=platform,
+            topic=state.get("topic", ""),
+            hook=state.get("hook", ""),
+            script=state.get("script", "")[:500],
+            cta=state.get("cta", ""),
+            caption=state.get("caption", ""),
+            hashtags=", ".join(state.get("hashtags", [])),
+            technical_metadata=json.dumps(state.get("technical_metadata", {})),
+            rubric_score=rubric_score,
+            quality_flags=", ".join(state.get("quality_flags", [])),
+            iteration_count=iteration_count,
+            max_iterations=state.get("max_iterations", 3),
+        )
+        human_text = HUMAN_PROMPT.format(platform=platform)
+        raw = _run_agent(llm, tools, system_text, human_text).strip()
         if raw.startswith("```"):
             raw = raw.split("```")[1]
             if raw.startswith("json"):
